@@ -1,0 +1,15 @@
+# CODEOWNERS: who must approve changes to which files.
+# The "protect-main" ruleset requires a code owner's approval on every PR.
+#
+# reinaertvdc     = repo owner, plays the security / platform team
+# foxandfish-alvin = second account, plays a developer
+#
+# Later lines win. Application code: either of you may approve the other's PR.
+*                       @reinaertvdc @foxandfish-alvin
+
+# The pipeline, its security config and this file itself: security team only.
+# A developer cannot weaken or remove a scan without security sign-off.
+/.github/               @reinaertvdc
+/.zap/                  @reinaertvdc
+/.pre-commit-config.yaml @reinaertvdc
+/Dockerfile             @reinaertvdc

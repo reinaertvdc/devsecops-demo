@@ -1,0 +1,32 @@
+# Dependabot version updates. (Security updates for vulnerable dependencies are
+# switched on separately in the repo settings by the setup script.)
+version: 2
+updates:
+  # Keeps the SHA-pinned actions in the workflows up to date.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7 # don't adopt brand-new releases immediately (supply-chain hygiene)
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directories: ["/", "/frontend"]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 7
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

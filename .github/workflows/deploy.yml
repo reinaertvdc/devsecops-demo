@@ -1,0 +1,92 @@
+# =============================================================================
+#  Reusable deployment workflow (called by devsecops.yml)
+#
+#  The `environment:` line is what makes this secure:
+#  - The environment's secrets (DEPLOY_API_KEY) are only released to this job,
+#    and only after the environment's protection rules pass:
+#      staging    -> only from the main branch
+#      production -> only from main, AND a required reviewer must approve,
+#                    AND the person who triggered the run cannot approve it
+#  - Developers can see that a secret exists, but never its value.
+#
+#  Before "deploying", the image signature and build provenance are verified,
+#  so only images built and signed by this repository's pipeline on main can
+#  be deployed.
+# =============================================================================
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      image:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Verify & deploy (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Verify signature and provenance (deployment policy gate)
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ inputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only accept images signed by THIS repository's pipeline, running on main.
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/devsecops.yml@refs/heads/main" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" > /dev/null
+          echo "Signature OK"
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY"
+
+      - name: Deploy (simulated)
+        env:
+          TARGET_ENV: ${{ inputs.environment }}
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ inputs.digest }}
+          DEPLOY_API_KEY: ${{ secrets.DEPLOY_API_KEY }} # environment secret, different per environment
+        run: |
+          if [ -z "$DEPLOY_API_KEY" ]; then
+            echo "::error::DEPLOY_API_KEY is not available to this job"
+            exit 1
+          fi
+          # Demo: GitHub masks secret values in logs (this prints ***).
+          # Masking is a safety net, not a control: a malicious workflow could
+          # still exfiltrate the value, which is why changes to workflows need
+          # security review (CODEOWNERS) and production needs an approver.
+          echo "Secret as the log shows it: $DEPLOY_API_KEY"
+          echo "Deploying $IMAGE@$DIGEST to $TARGET_ENV (${#DEPLOY_API_KEY}-character API key in use)"
+          {
+            echo "### Deployed to \`$TARGET_ENV\`"
+            echo ""
+            echo "- Image: \`$IMAGE@$DIGEST\`"
+            echo "- Signature: verified (keyless Sigstore, this repo's pipeline on main)"
+            echo "- Build provenance: verified (GitHub artifact attestation)"
+          } >> "$GITHUB_STEP_SUMMARY"

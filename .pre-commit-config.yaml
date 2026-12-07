@@ -1,0 +1,9 @@
+# Shift-left: catch secrets on the developer's laptop, before they ever reach git.
+#   pip install pre-commit
+#   pre-commit install
+# From then on every `git commit` runs Gitleaks on the staged changes.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks

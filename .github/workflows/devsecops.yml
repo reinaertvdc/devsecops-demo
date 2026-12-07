@@ -1,0 +1,514 @@
+# =============================================================================
+#  DevSecOps demo pipeline
+#
+#  PR / push ─┬─ Secret scan (Gitleaks) ──────────┐
+#             ├─ SAST (CodeQL: app code + workflows)
+#             ├─ SAST (Semgrep)                   │
+#             ├─ Pipeline lint (zizmor)           │
+#             ├─ Dependency review (PR only)      ├─► Publish, sign & attest ─► Deploy staging ─► Deploy production
+#             ├─ SCA + IaC + SBOM (Trivy, Syft)   │   (main only)               (auto)            (needs approval)
+#             └─ Build image ─┬─ Container scan ──┤
+#                             └─ DAST (ZAP) ──────┘
+#
+#  Gate philosophy
+#  - Checks that only look at what a PR *changes* always block
+#    (new secrets, new Semgrep findings, new vulnerable/AGPL dependencies,
+#    new CodeQL alerts via the "code_scanning" ruleset rule).
+#  - Checks that scan the *whole* app follow the repo variable SECURITY_GATE_MODE:
+#      audit   = report to the Security tab, never fail (default)
+#      enforce = fail the job on critical findings
+#    Juice Shop is vulnerable on purpose, so "enforce" turns the pipeline red.
+#
+#  Every third-party action is pinned to a full commit SHA (tags can be moved:
+#  see the March 2026 trivy-action compromise, CVE-2026-33634). Scanner
+#  binaries are pinned to a version and verified against a SHA-256 checksum.
+#  Dependabot keeps both up to date.
+# =============================================================================
+name: DevSecOps pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1" # weekly re-scan: new CVEs appear without code changes
+  workflow_dispatch:
+    inputs:
+      dast_profile:
+        description: "DAST profile: baseline = passive (~5 min), full = active attack (slow)"
+        type: choice
+        options: [baseline, full]
+        default: baseline
+
+# Least privilege: no token permissions by default, each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  # Superseded PR runs are cancelled; runs on main never cancel each other.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  GATE_EXIT_CODE: ${{ vars.SECURITY_GATE_MODE == 'enforce' && '1' || '0' }}
+  TRIVY_VERSION: "0.76.2"
+  TRIVY_SHA256: "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  SEMGREP_VERSION: "1.187.0"
+  ZIZMOR_VERSION: "1.33.1"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Secrets in git history
+  # ---------------------------------------------------------------------------
+  secret-scan:
+    name: Secret scan (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Gitleaks (pinned version, checksum verified)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  ${RUNNER_TEMP}/gitleaks.tgz" | sha256sum --check --strict -
+          sudo tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C /usr/local/bin gitleaks
+
+      - name: Scan for secrets
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # PR: only the new commits are scanned, and a new secret always blocks.
+            gitleaks git . --log-opts="${BASE_SHA}..${HEAD_SHA}" --redact --no-banner \
+              --report-format sarif --report-path gitleaks.sarif --exit-code 1
+          else
+            # main / schedule: full history, blocking depends on SECURITY_GATE_MODE.
+            gitleaks git . --redact --no-banner \
+              --report-format sarif --report-path gitleaks.sarif --exit-code "$GATE_EXIT_CODE"
+          fi
+
+      - name: Upload findings to code scanning
+        if: always() && hashFiles('gitleaks.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: gitleaks.sarif
+          category: gitleaks
+
+  # ---------------------------------------------------------------------------
+  # 2. SAST: CodeQL on the application AND on the workflows themselves
+  #    (the "actions" language finds e.g. script injection in pipelines)
+  # ---------------------------------------------------------------------------
+  codeql:
+    name: SAST (CodeQL, ${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+          config: |
+            paths-ignore:
+              - test
+
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  # ---------------------------------------------------------------------------
+  # 3. SAST: Semgrep Community Edition (diff-aware on PRs)
+  # ---------------------------------------------------------------------------
+  semgrep:
+    name: SAST (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Semgrep CE (pinned version)
+        run: pipx install "semgrep==${SEMGREP_VERSION}"
+
+      - name: Run Semgrep
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          args=(--config p/default --config p/owasp-top-ten --metrics off --exclude test
+                --sarif --output semgrep.sarif)
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            # PR: report only findings this PR introduces, and block on them.
+            args+=(--baseline-commit "$BASE_SHA" --error)
+          elif [ "$GATE_EXIT_CODE" = "1" ]; then
+            args+=(--error)
+          fi
+          semgrep scan "${args[@]}"
+
+      - name: Upload findings to code scanning
+        if: always() && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  # ---------------------------------------------------------------------------
+  # 4. The pipeline is code too: lint the workflows for CI/CD weaknesses
+  # ---------------------------------------------------------------------------
+  pipeline-lint:
+    name: Pipeline lint (zizmor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zizmor (pinned version)
+        run: pipx install "zizmor==${ZIZMOR_VERSION}"
+
+      - name: Audit GitHub Actions workflows
+        env:
+          GH_TOKEN: ${{ github.token }} # enables online audits, e.g. known-vulnerable or impostor action commits
+        run: |
+          zizmor --format plain .github/workflows || true
+          extra=()
+          if [ "$GATE_EXIT_CODE" != "1" ]; then extra=(--no-exit-codes); fi
+          zizmor --format sarif --min-severity medium "${extra[@]}" .github/workflows > zizmor.sarif
+
+      - name: Upload findings to code scanning
+        if: always() && hashFiles('zizmor.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: zizmor.sarif
+          category: zizmor
+
+  # ---------------------------------------------------------------------------
+  # 5. Dependency review: blocks PRs that ADD vulnerable or AGPL dependencies
+  # ---------------------------------------------------------------------------
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # to post the summary comment on the PR
+    steps:
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          deny-licenses: AGPL-3.0-only, AGPL-3.0-or-later
+          comment-summary-in-pr: always
+          show-openssf-scorecard: true
+
+  # ---------------------------------------------------------------------------
+  # 6. SCA + IaC misconfiguration + SBOM of the source tree
+  # ---------------------------------------------------------------------------
+  sca-iac:
+    name: SCA + IaC + SBOM (Trivy, Syft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy (pinned version, checksum verified)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  ${RUNNER_TEMP}/trivy.tgz" | sha256sum --check --strict -
+          sudo tar -xzf "$RUNNER_TEMP/trivy.tgz" -C /usr/local/bin trivy
+
+      - name: Scan dependencies and IaC (all findings to code scanning)
+        run: trivy fs --scanners vuln,misconfig --format sarif --output trivy-fs.sarif .
+
+      - name: Gate on critical, fixable dependency vulnerabilities
+        run: |
+          trivy fs --scanners vuln --severity CRITICAL --ignore-unfixed \
+            --exit-code "$GATE_EXIT_CODE" .
+
+      - name: Upload findings to code scanning
+        if: always() && hashFiles('trivy-fs.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Generate source SBOM (SPDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          artifact-name: sbom-source.spdx.json
+
+  # ---------------------------------------------------------------------------
+  # 7. Build the container image ONCE; every later stage uses this exact image
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image to a tarball
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          tags: juice-shop:ci
+          outputs: type=docker,dest=${{ runner.temp }}/image.tar
+          provenance: false
+          sbom: false
+          build-args: |
+            VCS_REF=${{ github.sha }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-image
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 8. Container scan: OS packages, app dependencies and secrets inside the image
+  # ---------------------------------------------------------------------------
+  container-scan:
+    name: Container scan (Trivy)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: container-image
+          path: ${{ runner.temp }}
+
+      - name: Install Trivy (pinned version, checksum verified)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  ${RUNNER_TEMP}/trivy.tgz" | sha256sum --check --strict -
+          sudo tar -xzf "$RUNNER_TEMP/trivy.tgz" -C /usr/local/bin trivy
+
+      - name: Scan image (all findings to code scanning)
+        run: trivy image --input "$RUNNER_TEMP/image.tar" --format sarif --output trivy-image.sarif
+
+      - name: Gate on critical, fixable vulnerabilities
+        run: |
+          trivy image --input "$RUNNER_TEMP/image.tar" --scanners vuln \
+            --severity CRITICAL --ignore-unfixed --exit-code "$GATE_EXIT_CODE"
+
+      - name: Upload findings to code scanning
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Load image for SBOM generation
+        run: docker load --input "$RUNNER_TEMP/image.tar"
+
+      - name: Generate image SBOM (SPDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: juice-shop:ci
+          format: spdx-json
+          artifact-name: sbom-image.spdx.json
+
+  # ---------------------------------------------------------------------------
+  # 9. DAST: run the image and attack it with OWASP ZAP
+  # ---------------------------------------------------------------------------
+  dast:
+    name: DAST (ZAP)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: container-image
+          path: ${{ runner.temp }}
+
+      - name: Start the application
+        run: |
+          docker load --input "$RUNNER_TEMP/image.tar"
+          docker run --detach --name app --publish 3000:3000 juice-shop:ci
+          timeout 180 bash -c 'until curl -fsS -o /dev/null http://localhost:3000; do sleep 3; done'
+
+      - name: ZAP baseline scan (passive)
+        if: github.event_name != 'workflow_dispatch' || inputs.dast_profile == 'baseline'
+        uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
+        with:
+          target: http://localhost:3000
+          rules_file_name: .zap/rules.tsv
+          cmd_options: -a
+          allow_issue_writing: false
+          fail_action: ${{ env.GATE_EXIT_CODE == '1' }}
+          artifact_name: zap-baseline-report
+
+      - name: ZAP full scan (active)
+        if: github.event_name == 'workflow_dispatch' && inputs.dast_profile == 'full'
+        uses: zaproxy/action-full-scan@3c58388149901b9a03b7718852c5ba889646c27c # v0.13.0
+        with:
+          target: http://localhost:3000
+          rules_file_name: .zap/rules.tsv
+          cmd_options: -a
+          allow_issue_writing: false
+          fail_action: ${{ env.GATE_EXIT_CODE == '1' }}
+          artifact_name: zap-full-report
+
+      - name: Stop the application
+        if: always()
+        run: docker rm --force app || true
+
+  # ---------------------------------------------------------------------------
+  # 10. Publish the scanned image, sign it and attach SBOM + build provenance
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish, sign & attest image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [secret-scan, codeql, semgrep, pipeline-lint, sca-iac, container-scan, dast]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # keyless signing (Sigstore) and attestations
+      attestations: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: container-image
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-image.spdx.json
+          path: ${{ runner.temp }}/sbom
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Push the exact image that was scanned
+        id: push
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker load --input "$RUNNER_TEMP/image.tar"
+          docker tag juice-shop:ci "$image:$GITHUB_SHA"
+          docker push "$image:$GITHUB_SHA"
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$image:$GITHUB_SHA" | cut -d@ -f2)"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Sign the image (keyless, Sigstore)
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+
+      - name: Attach the SBOM as a signed attestation
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          sbom="$(find "$RUNNER_TEMP/sbom" -type f -name '*.json' | head -n 1)"
+          cosign attest --yes --type spdxjson --predicate "$sbom" "$IMAGE@$DIGEST"
+
+      - name: Attach SLSA build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  # ---------------------------------------------------------------------------
+  # 11. Deployments: environments hold the secrets and the approval rules
+  # ---------------------------------------------------------------------------
+  deploy-staging:
+    name: Deploy to staging
+    needs: publish
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      image: ${{ needs.publish.outputs.image }}
+      digest: ${{ needs.publish.outputs.digest }}
+
+  deploy-production:
+    name: Deploy to production
+    needs: [publish, deploy-staging]
+    permissions:
+      contents: read
+      packages: read
+      attestations: read
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production
+      image: ${{ needs.publish.outputs.image }}
+      digest: ${{ needs.publish.outputs.digest }}
