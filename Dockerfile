@@ -1,4 +1,4 @@
-FROM node:24 AS installer
+FROM node:25 AS installer
 COPY . /juice-shop
 WORKDIR /juice-shop
 ARG NPM_VERSION=11.19.1
